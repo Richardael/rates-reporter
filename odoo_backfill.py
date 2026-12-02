@@ -43,7 +43,11 @@ def run(date_from: date, date_to: date, dry_run: bool) -> int:
     for day in days:
         rates = BcvRates(usd=usd[day], eur=eur[day], fecha_valor=date.fromisoformat(day), fuente="DolarAPI historico")
         logger.info(f"{day}: USD {rates.usd} EUR {rates.eur}")
-        notes = upsert_rates(odoo, rates, dry_run)
+        # `compra` (Binance P2P) es None: no hay historico de Binance, asi que
+        # las empresas a Binance se quedan con su tasa anterior (lo dice la
+        # nota de la fila). La firma de `upsert_rates` es
+        # (odoo, bcv_rates, compra, today, dry_run).
+        notes = upsert_rates(odoo, rates, None, date.fromisoformat(day), dry_run)
         if day in existing:
             logger.info(f"{day}: ya hay fila en x_tasa_cambio, no se duplica")
             continue

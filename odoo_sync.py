@@ -16,7 +16,7 @@ import argparse
 import os
 import sys
 from datetime import date, datetime, timezone
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
 from dotenv import load_dotenv
@@ -63,6 +63,98 @@ def rate_plan(company_id: int, bcv_rates: Optional[bcv.BcvRates], compra: Option
     return bcv_rates.fecha_valor.isoformat(), {BCV_CURRENCY: 1.0, "USD": bcv_rates.usd, "EUR": bcv_rates.eur}
 
 
+def anclajes_rotos(filas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Las filas de la MONEDA DE LA EMPRESA cuyo `rate` no es 1.
+
+    En Odoo 19 (`res.currency.rate`):
+
+        company_rate = rate / last_rate[empresa]
+
+    donde `last_rate[empresa]` es la fila mas RECIENTE de la MONEDA DE LA
+    EMPRESA (si no hay, vale 1). Ese valor es el ANCLAJE: multiplica TODAS
+    las tasas de la empresa.
+
+    Una fila de la moneda de la empresa con `rate` = 1 es la fila de
+    referencia (1 USD = 1 USD). Si su `rate` vale otra cosa (por ejemplo la
+    INVERSA de la tasa de ese dia), el anclaje multiplica todas las tasas de
+    la empresa por ese factor.
+
+    Eso fue lo que paso en Corporacion Garmont (33): una fila de USD del
+    21/07/2026 con `rate` = 0,0013564287942704448 (la inversa de la tasa de
+    ese dia) dejo el anclaje en 0,00135643, y las 109 filas de VEF/EUR
+    quedaron con el `rate` multiplicado por ese factor (1,44867 en vez de
+    1068). La contabilidad (`company_rate`) no se rompio nunca.
+
+    Odoo usa la fila MAS RECIENTE por fecha, asi que solo se avisa si la
+    mas reciente es la que esta rota: si la mas reciente vale 1, el anclaje
+    es 1 y todo esta bien (las filas anteriores da igual).
+
+    Se devuelven las filas IMPLICADAS (las que no valen 1), para poder decir
+    en el aviso cual es la que hay que arreglar.
+    """
+    if not filas:
+        return []
+    mas_reciente = max(filas, key=lambda f: str(f["name"]))
+    if abs(float(mas_reciente["rate"]) - 1.0) <= 1e-12:
+        return []
+    return [f for f in filas if abs(float(f["rate"]) - 1.0) > 1e-12]
+
+
+def avisos_de_la_tasa(
+    empresa: str,
+    moneda: str,
+    dia: str,
+    fila: Dict[str, Any],
+    valor_bcv: float,
+    anclas: Optional[List[Dict[str, Any]]] = None,
+) -> List[str]:
+    """Lo que hay que avisar de una tasa recien escrita en Odoo (vacio si esta bien).
+
+    Odoo guarda DOS cosas en cada fila de `res.currency.rate`:
+
+    - `rate`: la tasa CRUDA (la columna que se guarda).
+    - `company_rate`: la tasa RELATIVA a la moneda de la empresa (campo
+      CALCULADO). Es la que usa Odoo para convertir, asi que es la que no
+      puede quedar mal.
+
+    `company_rate` sale de `rate` dividida por el ANCLAJE de la empresa (ver
+    `anclajes_rotos`). Si el anclaje no es 1, todas las tasas de la empresa
+    quedan multiplicadas por ese error: la contabilidad sigue bien, pero el
+    `rate` deja de ser la tasa del BCV.
+
+    Por eso, despues de escribir, se relee la fila y se compara:
+
+      - si la tasa contable NO es la del BCV, es que la escritura no se
+        aplico (o que el anclaje esta roto y Odoo rehizo el calculo);
+      - si la tasa cruda NO coincide con la contable, el anclaje esta roto.
+    """
+
+    contable = float(fila.get("company_rate") or 0.0)
+    cruda = float(fila.get("rate") or 0.0)
+    margen = max(1e-6, abs(valor_bcv) * 1e-9)
+
+    if abs(contable - valor_bcv) > margen:
+        return [
+            f"{empresa}: la tasa contable de {moneda} del {dia} quedo en {contable:.8f} y no en "
+            f"la del BCV ({valor_bcv:.8f}): no se ha podido escribir."
+        ]
+    if abs(cruda - contable) > margen:
+        factor = cruda / contable if contable else 0.0
+        detalle = ""
+        if anclas:
+            detalle = " La fila que lo ancla es " + ", ".join(
+                f"#{a['id']} ({a['name']}, rate={float(a['rate']):.8f})" for a in anclas
+            ) + "."
+        return [
+            f"{empresa}: el 'rate' de {moneda} del {dia} es {cruda:.8f} y no coincide con su "
+            f"tasa contable ({contable:.8f}): el ANCLAJE de la empresa esta roto (factor "
+            f"{factor:.8f}). La contabilidad sigue bien, pero el 'rate' ya no es la tasa del "
+            f"BCV: hay que ejecutar la reparacion de tasas "
+            f"(backend/scripts/reparar-tasas-vef-garmont.ts).{detalle}"
+        ]
+    return []
+
+
 def upsert_rates(odoo: OdooClient, bcv_rates: Optional[bcv.BcvRates], compra: Optional[float], today: date, dry_run: bool) -> list:
     notes = []
     currencies = {c["name"]: c["id"] for c in odoo.search_read("res.currency", [["name", "in", [BCV_CURRENCY, "USD", "EUR"]]], ["name"], ALL_COMPANIES_CONTEXT)}
@@ -71,6 +163,7 @@ def upsert_rates(odoo: OdooClient, bcv_rates: Optional[bcv.BcvRates], compra: Op
 
     for company in companies:
         company_currency = company["currency_id"][1]
+        nuevas: list = []
         plan = rate_plan(company["id"], bcv_rates, compra, today)
         if plan is None:
             notes.append(f"{company['name']}: sin tasa ({'Binance' if company['id'] in BINANCE_RATE_COMPANY_IDS else 'BCV'} no disponible), se mantiene la anterior")
@@ -80,6 +173,31 @@ def upsert_rates(odoo: OdooClient, bcv_rates: Optional[bcv.BcvRates], compra: Op
             notes.append(f"{company['name']}: moneda {company_currency} no soportada, omitida")
             continue
         context = {"allowed_company_ids": [company["id"]], "active_test": False}
+        # El ANCLAJE de la empresa: la fila mas reciente de su MONEDA. Si su
+        # `rate` no es 1, multiplica TODAS las tasas de la empresa (ver
+        # `anclajes_rotos`). Se mira UNA vez por empresa, antes de escribir.
+        try:
+            filas_moneda = odoo.search_read(
+                "res.currency.rate",
+                [["currency_id", "=", company["currency_id"][0]], ["company_id", "=", company["id"]]],
+                ["id", "name", "rate"],
+                context,
+            )
+            anclas = anclajes_rotos(filas_moneda)
+            if anclas:
+                mas_reciente = max(anclas, key=lambda f: str(f["name"]))
+                notes.append(
+                    f"{company['name']}: el ANCLAJE de la empresa esta roto: la fila mas "
+                    f"reciente de su moneda (#{mas_reciente['id']}, {mas_reciente['name']}) "
+                    f"tiene 'rate' = {float(mas_reciente['rate']):.8f} en vez de 1. Eso "
+                    f"multiplica TODAS las tasas de la empresa por ese factor: la "
+                    f"contabilidad sigue bien, pero el 'rate' deja de ser la tasa del BCV. "
+                    f"Hay que ejecutar la reparacion de tasas "
+                    f"(backend/scripts/reparar-tasas-vef-garmont.ts)."
+                )
+        except Exception as e:  # noqa: BLE001 - una comprobacion fallida no debe parar la carga
+            logger.warning(f"{company['name']}: no se pudo comprobar el anclaje de la empresa: {e}")
+            anclas = []
         for currency, value in company_rates(bs_per, company_currency).items():
             currency_id = currencies.get(currency)
             if not currency_id:
@@ -90,17 +208,40 @@ def upsert_rates(odoo: OdooClient, bcv_rates: Optional[bcv.BcvRates], compra: Op
             existing = odoo.search_read(
                 "res.currency.rate",
                 [["currency_id", "=", currency_id], ["company_id", "=", company["id"]], ["name", op, day]],
-                ["name", "company_rate"],
+                ["id", "name", "company_rate"],
                 context,
             )
             same_day = [r for r in existing if r["name"] == day]
             logger.info(f"{company['name']}: {'actualiza' if same_day else 'crea'} {currency} {day} = {value:.8f}")
+            nuevas = [r["id"] for r in existing]
             if dry_run:
                 continue
             if existing:
                 odoo.write("res.currency.rate", [r["id"] for r in existing], {"company_rate": value}, context)
             if not same_day:
-                odoo.create("res.currency.rate", {"currency_id": currency_id, "company_id": company["id"], "name": day, "company_rate": value}, context)
+                nuevo_id = odoo.create("res.currency.rate", {"currency_id": currency_id, "company_id": company["id"], "name": day, "company_rate": value}, context)
+                nuevas.append(nuevo_id)
+
+            # ── LA COMPROBACION (02/12/2026) ──────────────────────────────────
+            #
+            # Se relee lo que se acaba de escribir y se comprueba que la tasa
+            # que ha quedado en Odoo es la del BCV. Si no lo es, se AVISA (con
+            # el motivo y lo que hay que hacer) en vez de que el fallo pase en
+            # silencio.
+            #
+            # Una comprobacion que falle NO puede parar la carga: si falla, se
+            # avisa en el log y se sigue.
+            try:
+                leidas = odoo.search_read(
+                    "res.currency.rate",
+                    [["id", "in", nuevas]],
+                    ["rate", "company_rate"],
+                    context,
+                )
+                for l in leidas:
+                    notes.extend(avisos_de_la_tasa(company["name"], currency, day, l, value, anclas))
+            except Exception as e:  # noqa: BLE001 - una comprobacion fallida no debe parar la carga
+                logger.warning(f"{company['name']}: no se pudo comprobar la tasa de {currency} {day}: {e}")
     return notes
 
 
